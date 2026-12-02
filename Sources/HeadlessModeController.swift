@@ -427,7 +427,8 @@ final class HeadlessModeController {
                 defer { IOObjectRelease(rootDomain) }
                 if let port = IONotificationPortCreate(kIOMainPortDefault) {
                     let source = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
-                    CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+                    // 注册到 commonModes：模态弹窗、菜单展开期间主 run loop 不在 defaultMode，否则这期间收不到合盖事件
+                    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
                     let userInfo = Unmanaged.passUnretained(self).toOpaque()
                     var notification: io_object_t = 0
                     let kr = IOServiceAddInterestNotification(
@@ -444,7 +445,7 @@ final class HeadlessModeController {
                         lidRunLoopSource = source
                         NSLog("MacHead: 成功注册合盖/开盖状态监听 (初始合盖: %d)", initialClosed ? 1 : 0)
                     } else {
-                        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+                        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
                         IONotificationPortDestroy(port)
                         NSLog("MacHead: 注册合盖/开盖状态监听失败: %d", kr)
                     }
@@ -468,7 +469,7 @@ final class HeadlessModeController {
             lidNotification = 0
         }
         if let source = lidRunLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             lidRunLoopSource = nil
         }
         if let port = lidNotifyPort {
@@ -486,14 +487,26 @@ final class HeadlessModeController {
         guard UserDefaults.standard.bool(forKey: "AutoSyncHeadlessWithLid") else { return }
         guard previousClosed != currentClosed else { return }
 
-        applyLidSyncPolicy(isClosed: currentClosed, trigger: currentClosed ? "检测到笔记本合盖" : "检测到笔记本开盖")
+        if currentClosed {
+            applyLidSyncPolicy(isClosed: true, trigger: "检测到笔记本合盖")
+            return
+        }
+        // 开盖通常就是唤醒动作本身：通知在唤醒一开始就送达，此时外接屏可能还没回到 online 列表，
+        // WindowServer 也未必能立刻接受恢复内屏的配置。与 systemDidWake 一样等唤醒稳定期（1.2 秒）过后再判定，
+        // 执行前复核仍是开盖状态
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, !self.isLidClosed() else { return }
+            self.applyLidSyncPolicy(isClosed: false, trigger: "检测到笔记本开盖")
+        }
     }
 
-    /// 用户在偏好设置或 Web 面板切换「合盖自动无头 · 开盖恢复内屏」时立即对齐当前状态
+    /// 用户在偏好设置或 Web 面板打开「合盖自动无头 · 开盖恢复内屏」时，当前处于合盖状态就立即进入无头。
+    /// 退出无头只响应真实的合盖→开盖边沿：没有盖的机型 isLidClosed() 恒为 false，
+    /// 若打开开关时按「开盖」对齐，无盖机型会退出无头并失去唯一的虚拟屏
     func evaluateLidSyncOnSettingChange(enabled: Bool) {
         let currentClosed = isLidClosed()
         lastKnownLidClosed = currentClosed
-        guard enabled else { return }
+        guard enabled, currentClosed, !isHeadlessModeEnabled else { return }
 
         applyLidSyncPolicy(isClosed: currentClosed, trigger: "已启用「合盖自动无头」")
     }
@@ -1173,6 +1186,8 @@ final class HeadlessModeController {
         controller.lastKnownLidClosed = true
         controller.mockLidClosed = false
         controller.handleLidStateChange()
+        // 开盖判定排在唤醒稳定期之后，排水窗口要覆盖这段延迟
+        drainMainQueue(seconds: 1.4)
         precondition(controller.wasDisableHeadlessModeCalled, "FAIL: disableHeadlessMode was not called when lid opened!")
         precondition(controller.lastKnownLidClosed == false, "FAIL: lastKnownLidClosed should update to false!")
         print("Test 30: PASS")
@@ -1189,6 +1204,7 @@ final class HeadlessModeController {
         controller.lastKnownLidClosed = true
         controller.mockLidClosed = false
         controller.handleLidStateChange()
+        drainMainQueue(seconds: 1.4)
         precondition(!controller.wasDisableHeadlessModeCalled, "FAIL: Headless mode should stay enabled when external display is present and AutoRestoreHeadlessOnConnect is true!")
 
         resetHooks()
@@ -1196,6 +1212,7 @@ final class HeadlessModeController {
         controller.lastKnownLidClosed = true
         controller.mockLidClosed = false
         controller.handleLidStateChange()
+        drainMainQueue(seconds: 1.4)
         precondition(controller.wasDisableHeadlessModeCalled, "FAIL: Headless mode should disable on lid open when AutoRestoreHeadlessOnConnect is false!")
         print("Test 31: PASS")
 
@@ -1246,6 +1263,66 @@ final class HeadlessModeController {
         controller.handleLidStateChange()
         precondition(!controller.wasEnableHeadlessModeCalled, "FAIL: Should not enable headless when AutoSyncHeadlessWithLid is false!")
         print("Test 34: PASS")
+
+        // Test 35: Turning on lid sync with the lid open must leave headless mode alone.
+        // Only a real close -> open edge restores the built-in display; machines without a lid report the lid as open.
+        print("Test 35: Turning on lid sync with the lid open leaves headless mode untouched...")
+        resetHooks()
+        controller.isHeadlessModeEnabled = true
+        controller.mockExternalDisplays = []
+        controller.mockLidClosed = false
+        controller.evaluateLidSyncOnSettingChange(enabled: true)
+        precondition(!controller.wasDisableHeadlessModeCalled, "FAIL: Turning on lid sync exited headless mode while the lid is open!")
+        print("Test 35: PASS")
+
+        // Test 36: Turning on lid sync with the lid closed enters headless mode right away
+        print("Test 36: Turning on lid sync with the lid closed enters headless mode...")
+        resetHooks()
+        controller.isHeadlessModeEnabled = false
+        controller.mockExternalDisplays = []
+        controller.mockLidClosed = true
+        controller.evaluateLidSyncOnSettingChange(enabled: true)
+        precondition(controller.wasEnableHeadlessModeCalled, "FAIL: Turning on lid sync did not enter headless mode while the lid is closed!")
+        print("Test 36: PASS")
+
+        // Test 37: Opening the lid is usually the wake trigger itself. Right at wake the external display list can be
+        // transiently empty and WindowServer may not accept display changes yet, so the lid-open decision waits for
+        // the wake stabilization period and re-reads the display list before acting.
+        print("Test 37: Lid open at wake waits for the stabilization period and re-reads external displays...")
+        resetHooks()
+        UserDefaults.standard.set(true, forKey: "AutoSyncHeadlessWithLid")
+        UserDefaults.standard.set(true, forKey: "AutoRestoreHeadlessOnConnect")
+        controller.isHeadlessModeEnabled = true
+        controller.lastKnownLidClosed = true
+        controller.mockLidClosed = false
+        controller.mockExternalDisplays = [] // Dock handshake not finished at wake
+        controller.handleLidStateChange()
+        drainMainQueue(seconds: 0.1)
+        let exitedBeforeStabilized = controller.wasDisableHeadlessModeCalled
+        controller.mockExternalDisplays = [101] // Handshake finishes within the stabilization period
+        drainMainQueue(seconds: 1.4)
+        // 断言前还原：precondition 失败时 defer 不会执行，非默认值不能留在真实偏好域
+        UserDefaults.standard.set(false, forKey: "AutoSyncHeadlessWithLid")
+        precondition(!exitedBeforeStabilized, "FAIL: Headless mode was exited before the wake stabilization period ended!")
+        precondition(!controller.wasDisableHeadlessModeCalled, "FAIL: Headless mode was exited although the external display came back within the stabilization period!")
+        print("Test 37: PASS")
+
+        // Test 38: The delayed lid-open decision is dropped when the lid is closed again before it runs
+        print("Test 38: Lid closed again before the delayed decision keeps headless mode...")
+        resetHooks()
+        UserDefaults.standard.set(true, forKey: "AutoSyncHeadlessWithLid")
+        controller.isHeadlessModeEnabled = true
+        controller.lastKnownLidClosed = true
+        controller.mockLidClosed = false
+        controller.mockExternalDisplays = []
+        controller.handleLidStateChange()
+        controller.mockLidClosed = true // Closed again within the stabilization period
+        controller.handleLidStateChange()
+        drainMainQueue(seconds: 1.4)
+        // 断言前还原：precondition 失败时 defer 不会执行，非默认值不能留在真实偏好域
+        UserDefaults.standard.set(false, forKey: "AutoSyncHeadlessWithLid")
+        precondition(!controller.wasDisableHeadlessModeCalled, "FAIL: A stale lid-open decision exited headless mode after the lid was closed again!")
+        print("Test 38: PASS")
 
         print("All Tests Passed Successfully! 🎉")
     }
