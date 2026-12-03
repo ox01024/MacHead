@@ -1,7 +1,7 @@
 {
-  "version": "0.1.31",
-  "build": 35,
-  "pubDate": "2026-11-22",
-  "url": "https://releases.headlessmac.com/MacHead-v0.1.31-macos-universal.dmg",
-  "releaseNotes": "修复合盖无外接屏时远程桌面（UU 远程 / RustDesk / ToDesk 等）画面反复闪烁与锁屏死循环：纯无头模式自动创建虚拟显示器，系统全程有屏，远控采集稳定 (fixes #23)"
+  "version": "0.1.32",
+  "build": 36,
+  "pubDate": "2026-12-03",
+  "url": "https://releases.headlessmac.com/MacHead-v0.1.32-macos-universal.dmg",
+  "releaseNotes": "1. 新增「合盖自动无头 · 开盖恢复内屏」开关（默认关闭）：合盖时自动进入无头模式，开盖且无外接屏拦截时自动恢复内屏，可在偏好设置与网页面板中开启 (#27)；2. 修复用过外接屏之后再开纯无头，被误判为外接屏拔线而自动退出无头的问题；3. 修复关闭「断开外接显示器时自动退出」后拔掉最后一块外接屏，机器停在无显示器状态直到下次唤醒的问题；4. 修复未开启麦克风静音时，退出无头会解除用户自己设置的麦克风静音的问题"
 }
