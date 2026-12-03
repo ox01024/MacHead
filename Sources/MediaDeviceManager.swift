@@ -7,6 +7,10 @@ final class MediaDeviceManager {
     
     private var originalMuteState: Bool?
     
+    // MARK: - Test Hooks（约定与 HeadlessModeController 一致：只记录，不触碰真实设备）
+    /// 测试模式下记录 isMuted 收到的写入
+    var recordedMuteWrites: [Bool] = []
+    
     private init() {}
     
     /// 获取默认输入设备 ID
@@ -54,6 +58,10 @@ final class MediaDeviceManager {
             return isMuted != 0
         }
         set {
+            if HeadlessModeController.shared.isTestMode {
+                recordedMuteWrites.append(newValue)
+                return
+            }
             guard let deviceID = defaultInputDeviceID else { return }
             
             var muteVal: UInt32 = newValue ? 1 : 0
@@ -103,17 +111,12 @@ final class MediaDeviceManager {
         }
     }
     
-    /// 无头模式退出时调用：恢复麦克风的原始状态
+    /// 无头模式退出时调用：恢复麦克风的原始状态；没有缓存说明 MacHead 未静音过，不做任何改动
     func unmuteBuiltInMicrophone() {
-        if let original = originalMuteState {
-            isMuted = original
-            NSLog("MacHead: 已从缓存恢复麦克风的原始静音状态: \(original)")
-            originalMuteState = nil
-        } else {
-            // Fallback: if no cache, unmute it
-            isMuted = false
-            NSLog("MacHead: 无静音状态缓存，默认将麦克风恢复为解除静音状态")
-        }
+        guard let original = originalMuteState else { return }
+        isMuted = original
+        NSLog("MacHead: 已从缓存恢复麦克风的原始静音状态: \(original)")
+        originalMuteState = nil
     }
     
     /// 强制解除静音并清除缓存状态

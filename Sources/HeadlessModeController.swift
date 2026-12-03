@@ -93,8 +93,11 @@ private func displayReconfigurationCallback(
                 }
                 controller.triggerSafeRecovery()
             }
+            return
         }
-        return
+        // 无头模式下拔掉最后一块外接屏但未开启自动退出：保持无头，落到下方守护逻辑由虚拟显示器补位；
+        // 其余情况（非无头，或从未有过外接屏）到此结束
+        guard hadExternals, controller.isHeadlessModeEnabled else { return }
     }
 
     // 无头模式下内屏被系统意外点亮（插拔/唤醒）：延迟片刻让系统稳定后重新切断
@@ -240,12 +243,13 @@ final class HeadlessModeController {
         // 避免 WindowServer 因「无屏 + 合盖」对远控唤醒只给临时宽限（DMGrace ~10s），
         // 到期强制熄屏触发「断电 → 锁屏 → ScreenCaptureKit 断流 → 再唤醒」闪烁循环（issue #23）
         syncVirtualDisplay(externals: externals)
-        guard !isHeadlessModeEnabled, !isTestMode else { return }
+        guard !isHeadlessModeEnabled else { return }
+        // 本次会话的外接屏记录从此刻算起：没有外接屏时也要清空，
+        // 否则会沿用上一次会话的记录，把纯无头误判成「外接屏被拔掉」
+        lastKnownExternalDisplays = externals
+        guard !isTestMode else { return }
         isHeadlessModeEnabled = true
         activeExternalDisplays = externals
-        if !externals.isEmpty {
-            lastKnownExternalDisplays = externals
-        }
         UserDefaults.standard.set(true, forKey: "HeadlessModeEnabled")
         NSLog("MacHead: 正在启用无头模式...")
         
@@ -1323,6 +1327,50 @@ final class HeadlessModeController {
         UserDefaults.standard.set(false, forKey: "AutoSyncHeadlessWithLid")
         precondition(!controller.wasDisableHeadlessModeCalled, "FAIL: A stale lid-open decision exited headless mode after the lid was closed again!")
         print("Test 38: PASS")
+
+        // Test 39: Unplugging the last external display while AutoExitHeadlessOnDisconnect is off.
+        // Headless mode stays on and the virtual display takes over, so the system is never left with zero displays.
+        print("Test 39: Unplugging the last external display with auto-exit off brings up the virtual display...")
+        resetHooks()
+        UserDefaults.standard.set(false, forKey: "AutoExitHeadlessOnDisconnect")
+        VirtualDisplayManager.shared.wasCreateCalled = false
+        fireChange(headless: true, previous: [101], current: [])
+        drainMainQueue()
+        // 断言前先还原：precondition 失败时 defer 不会执行，非默认值不能留在真实偏好域
+        UserDefaults.standard.set(originalAutoExit, forKey: "AutoExitHeadlessOnDisconnect")
+        precondition(!controller.wasTriggerSafeRecoveryCalled, "FAIL: Safe recovery was triggered although auto-exit is off!")
+        precondition(controller.isHeadlessModeEnabled, "FAIL: Headless mode was exited although auto-exit is off!")
+        precondition(VirtualDisplayManager.shared.wasCreateCalled, "FAIL: Virtual display was not brought up after unplugging the last external display with auto-exit off!")
+        print("Test 39: PASS")
+
+        // Test 40: Enabling pure headless after an earlier session that had an external display.
+        // The leftover record must be reset, otherwise the next display event is misjudged as an unplug and exits headless mode.
+        print("Test 40: Pure headless enabled after an external-display session is not misjudged as unplugged...")
+        resetHooks()
+        UserDefaults.standard.set(true, forKey: "AutoExitHeadlessOnDisconnect")
+        controller.isHeadlessModeEnabled = false
+        controller.activeExternalDisplays = []
+        controller.lastKnownExternalDisplays = [101] // Left over from the previous headless session
+        controller.mockExternalDisplays = []
+        controller.enableHeadlessMode()
+        precondition(controller.lastKnownExternalDisplays.isEmpty, "FAIL: Enabling pure headless mode did not reset the external display record!")
+        controller.isHeadlessModeEnabled = true
+        // 纯无头下的普通显示器事件到此结束：既不误判拔线，也不触碰虚拟屏（保活由唤醒路径负责）
+        VirtualDisplayManager.shared.wasCreateCalled = false
+        displayReconfigurationCallback(displayID: 101, flags: [],
+                                       userInfo: Unmanaged.passUnretained(controller).toOpaque())
+        drainMainQueue()
+        precondition(!controller.wasTriggerSafeRecoveryCalled, "FAIL: Safe recovery was falsely triggered by a leftover external display record!")
+        precondition(!VirtualDisplayManager.shared.wasCreateCalled, "FAIL: Virtual display was recreated by a display event that is not an unplug!")
+        print("Test 40: PASS")
+
+        // Test 41: Leaving headless mode must not touch a microphone that MacHead never muted.
+        // Nothing has muted it in this process, so there is no cached state to restore.
+        print("Test 41: Leaving headless mode leaves a never-muted microphone untouched...")
+        MediaDeviceManager.shared.recordedMuteWrites = []
+        MediaDeviceManager.shared.unmuteBuiltInMicrophone()
+        precondition(MediaDeviceManager.shared.recordedMuteWrites.isEmpty, "FAIL: Microphone was force-unmuted on headless exit although MacHead never muted it!")
+        print("Test 41: PASS")
 
         print("All Tests Passed Successfully! 🎉")
     }
